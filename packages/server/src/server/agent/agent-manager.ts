@@ -178,12 +178,16 @@ async function assertUsableWorkingDirectory(cwd: string): Promise<void> {
       "code" in error &&
       (error as NodeJS.ErrnoException).code === "ENOENT"
     ) {
-      throw new Error(`Working directory does not exist: ${cwd}`, { cause: error });
+      throw new Error(`Working directory does not exist: ${cwd}`, {
+        cause: error,
+      });
     }
     if (error instanceof Error) {
       throw error;
     }
-    throw new Error(`Failed to access working directory: ${cwd}`, { cause: error });
+    throw new Error(`Failed to access working directory: ${cwd}`, {
+      cause: error,
+    });
   }
 }
 
@@ -272,9 +276,18 @@ export type {
 
 export type AgentManagerEvent =
   | { type: "agent_state"; agent: ManagedAgent }
-  | { type: "agent_removed"; agentId: string; workspaceId?: string; internal: boolean }
+  | {
+      type: "agent_removed";
+      agentId: string;
+      workspaceId?: string;
+      internal: boolean;
+    }
   | { type: "provider_subagent"; event: ProviderSubagentStoreEvent }
-  | { type: "background_work"; agentId: string; items: AgentBackgroundWorkItem[] }
+  | {
+      type: "background_work";
+      agentId: string;
+      items: AgentBackgroundWorkItem[];
+    }
   | { type: "timeline_replacement"; agentId: string; epoch: string }
   | {
       type: "agent_stream";
@@ -842,6 +855,8 @@ export class AgentManager {
   >();
   private readonly clients = new Map<AgentProvider, AgentClient>();
   private readonly providerEnabled = new Map<AgentProvider, boolean>();
+  private readonly timelineHydrations = new Map<string, Promise<void>>();
+  private readonly unprimedClosedTimelines = new Set<string>();
   private readonly providerDefinitions = new Map<AgentProvider, ProviderEnabledFlag>();
   private readonly agents = new Map<string, LiveManagedAgent>();
   private readonly timelineStore: InMemoryAgentTimelineStore;
@@ -905,7 +920,10 @@ export class AgentManager {
     this.configurePaseoTools(options);
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
-    this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
+    this.logger = options.logger.child({
+      module: "agent",
+      component: "agent-manager",
+    });
     this.rescueTimeouts = {
       reloadSessionCloseMs:
         options.rescueTimeouts?.reloadSessionCloseMs ?? RELOAD_SESSION_CLOSE_TIMEOUT_MS,
@@ -1045,7 +1063,10 @@ export class AgentManager {
     return this.pluginAgentTools.callTool(
       tool.pluginId,
       tool.pluginInstanceId,
-      describeHookAgent({ ...agent, title: record?.title ?? agent.config.title }),
+      describeHookAgent({
+        ...agent,
+        title: record?.title ?? agent.config.title,
+      }),
       tool.name,
       input,
       signal,
@@ -1122,8 +1143,10 @@ export class AgentManager {
   }
 
   private nextStoredUpdatedAt(record: StoredAgentRecord): string {
-    const previousMs = Date.parse(record.updatedAt);
+    const parsedPreviousMs = Date.parse(record.updatedAt);
     const nowMs = Date.now();
+    // A damaged stored timestamp parses to NaN, which would make toISOString throw.
+    const previousMs = Number.isNaN(parsedPreviousMs) ? nowMs - 1 : parsedPreviousMs;
     const nextMs = nowMs > previousMs ? nowMs : previousMs + 1;
     return new Date(nextMs).toISOString();
   }
@@ -1145,6 +1168,23 @@ export class AgentManager {
     );
   }
 
+  private replayStateTo(record: SubscriptionRecord): void {
+    if (record.agentId) {
+      const agent = this.agents.get(record.agentId);
+      if (agent) {
+        record.callback({ type: "agent_state", agent: { ...agent } });
+      }
+      return;
+    }
+    // Global subscribers skip internal agents unless they opted in.
+    for (const agent of this.agents.values()) {
+      if (agent.internal && !record.includeInternal) {
+        continue;
+      }
+      record.callback({ type: "agent_state", agent: { ...agent } });
+    }
+  }
+
   subscribe(callback: AgentSubscriber, options?: SubscribeOptions): () => void {
     const targetAgentId =
       options?.agentId == null ? null : validateAgentId(options.agentId, "subscribe");
@@ -1156,25 +1196,12 @@ export class AgentManager {
     this.subscribers.add(record);
 
     if (options?.replayState !== false) {
-      if (record.agentId) {
-        const agent = this.agents.get(record.agentId);
-        if (agent) {
-          callback({
-            type: "agent_state",
-            agent: { ...agent },
-          });
-        }
-      } else {
-        // Global subscribers skip internal agents unless they opted in.
-        for (const agent of this.agents.values()) {
-          if (agent.internal && !record.includeInternal) {
-            continue;
-          }
-          callback({
-            type: "agent_state",
-            agent: { ...agent },
-          });
-        }
+      try {
+        this.replayStateTo(record);
+      } catch (error) {
+        // The caller never receives the unsubscribe function, so it cannot remove itself.
+        this.subscribers.delete(record);
+        throw error;
       }
     }
 
@@ -1309,7 +1336,10 @@ export class AgentManager {
   }
 
   async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
-    const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
+    const normalizedConfig = await this.normalizeConfig(config, {
+      resolveDefaultModel: false,
+    });
+    this.requireEnabledProvider(normalizedConfig.provider);
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model) {
       return [];
@@ -1346,7 +1376,10 @@ export class AgentManager {
   }
 
   async listDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
-    const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
+    const normalizedConfig = await this.normalizeConfig(config, {
+      resolveDefaultModel: false,
+    });
+    this.requireEnabledProvider(normalizedConfig.provider);
     const client = this.requireClient(normalizedConfig.provider);
     const options = this.effectiveOptionsFor(
       normalizedConfig.provider,
@@ -1372,7 +1405,10 @@ export class AgentManager {
       // selection matches what the first turn runs with.
       return {
         controls: session.controls ?? [],
-        options: this.openedEffectiveOptions({ session, launchedOptions: options }),
+        options: this.openedEffectiveOptions({
+          session,
+          launchedOptions: options,
+        }),
       };
     } finally {
       try {
@@ -1561,13 +1597,23 @@ export class AgentManager {
         }),
         internal: config.internal,
       };
-      options = { ...options, env: request.env, metadata: request.metadata ?? options.metadata };
+      options = {
+        ...options,
+        env: request.env,
+        metadata: request.metadata ?? options.metadata,
+      };
     }
-    await this.deleteAgentState(resolvedAgentId);
+    // A live agent owns this id. Refuse before discarding anything that belongs to it.
+    if (this.agents.has(resolvedAgentId)) {
+      throw new Error(`Agent with id ${resolvedAgentId} already exists`);
+    }
+    this.discardRetainedAgentState(resolvedAgentId);
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       config,
       resolvedAgentId,
-      { env: options?.env },
+      {
+        env: options?.env,
+      },
     );
     this.requireEnabledProvider(storedConfig.provider);
     const client = await this.requireAvailableClient({
@@ -1592,9 +1638,20 @@ export class AgentManager {
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
-    const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+    const launchedOptions = this.launchOptionsFor({
+      client,
+      own: storedConfig.providerOptions,
+    });
     const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
+    try {
+      // Rows a previous agent with this id left behind would seed the new timeline. They are
+      // dropped only now, once nothing can fail before the new agent takes the id.
+      await this.deleteCommittedTimeline(resolvedAgentId);
+    } catch (error) {
+      await this.closeUnregisteredSession(session);
+      throw error;
+    }
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       launchedOptions,
       labels: options.labels,
@@ -1692,15 +1749,25 @@ export class AgentManager {
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
     const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
-    const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
+    const currentResumeOptions = {
+      purpose,
+    } satisfies AgentResumeSessionOptions;
 
     const launchEnv = record?.launchEnv;
     const workspaceId = resolveResumeWorkspaceId({ options, record });
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       mergedConfig,
       resolvedAgentId,
-      { purpose, env: launchEnv },
+      {
+        purpose,
+        env: launchEnv,
+      },
     );
+    // Reading an archived agent's history runs nothing, so only interactive sessions need the
+    // provider to be enabled.
+    if (purpose === "interactive") {
+      this.requireEnabledProvider(handle.provider);
+    }
     const client = this.requireClient(handle.provider);
     const available = await client.isAvailable();
     if (!available) {
@@ -1725,7 +1792,10 @@ export class AgentManager {
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+    const launchedOptions = this.launchOptionsFor({
+      client,
+      own: storedConfig.providerOptions,
+    });
     const session = await client.resumeSession(
       handle,
       providerLaunchConfig,
@@ -1770,8 +1840,18 @@ export class AgentManager {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(this.idFactory(), "importProviderSession");
     this.requireEnabledProvider(input.provider);
+    for (const live of this.agents.values()) {
+      if (
+        live.provider === input.provider &&
+        live.persistence?.sessionId === input.providerHandleId
+      ) {
+        throw new Error(`Provider session is already imported: ${input.providerHandleId}`);
+      }
+    }
 
-    const client = await this.requireAvailableClient({ provider: input.provider });
+    const client = await this.requireAvailableClient({
+      provider: input.provider,
+    });
     if (!client.importSession) {
       throw new Error(`Provider '${input.provider}' does not support importing sessions`);
     }
@@ -1799,7 +1879,10 @@ export class AgentManager {
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+    const launchedOptions = this.launchOptionsFor({
+      client,
+      own: storedConfig.providerOptions,
+    });
     const imported = await client.importSession(
       {
         providerHandleId: input.providerHandleId,
@@ -1834,8 +1917,17 @@ export class AgentManager {
         publishWhenReady: true,
       });
       for (const event of imported.providerSubagentEvents ?? []) {
-        const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-        this.dispatch({ type: "provider_subagent", event: update });
+        // The agent is registered by now. Failing the import over a subagent replay would
+        // report an error for an agent that exists.
+        try {
+          const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
+          this.dispatch({ type: "provider_subagent", event: update });
+        } catch (error) {
+          this.logger.warn(
+            { err: error, agentId: agent.id },
+            "Failed to apply imported provider subagent event",
+          );
+        }
       }
       return agent;
     } finally {
@@ -1881,6 +1973,7 @@ export class AgentManager {
     const preservedAttention = existing.attention;
     const handle = existing.persistence;
     const provider = handle?.provider ?? existing.provider;
+    this.requireEnabledProvider(provider);
     const client = this.requireClient(provider);
     const refreshConfig = {
       ...existing.config,
@@ -1890,7 +1983,9 @@ export class AgentManager {
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       refreshConfig,
       agentId,
-      { env: existing.launchEnv },
+      {
+        env: existing.launchEnv,
+      },
     );
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
     const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
@@ -1932,7 +2027,10 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
-      const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+      const launchedOptions = this.launchOptionsFor({
+        client,
+        own: storedConfig.providerOptions,
+      });
       session = handle
         ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
         : await client.createSession(providerLaunchConfig, launchContext);
@@ -2184,6 +2282,11 @@ export class AgentManager {
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearBackgroundWork(agentId);
     const closedAgent = this.prepareAgentForClosure(agent, "agent closed");
+    if (agent.historyPrimed) {
+      this.unprimedClosedTimelines.delete(agentId);
+    } else {
+      this.unprimedClosedTimelines.add(agentId);
+    }
 
     let persistError: unknown;
     try {
@@ -2239,7 +2342,10 @@ export class AgentManager {
       const archivedAt = requestedArchivedAt ?? new Date().toISOString();
       const lastMessage = await this.getLastAssistantMessage(agentId);
       const record = buildArchivedAgentRecord(
-        toStoredAgentRecord(agent, { title: agent.config.title ?? null, internal: true }),
+        toStoredAgentRecord(agent, {
+          title: agent.config.title ?? null,
+          internal: true,
+        }),
         { archivedAt, updatedAt: archivedAt },
       );
       await this.closeAgentRuntime(agentId);
@@ -2263,12 +2369,23 @@ export class AgentManager {
     const archivedRecord = await this.markRecordArchived(stored, requestedArchivedAt);
     const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
-    await this.closeAgentRuntime(agentId);
-    await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
-    this.discardRetainedAgentState(agentId);
+    // The record is already archived, so children must follow even when tearing down this
+    // runtime fails. The archive stays idempotent, so the caller can retry the teardown.
+    let teardownError: { error: unknown } | null = null;
+    try {
+      await this.closeAgentRuntime(agentId);
+      await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
+      this.discardRetainedAgentState(agentId);
+    } catch (error) {
+      teardownError = { error };
+      this.logger.warn({ err: error, agentId }, "Archived agent runtime teardown failed");
+    }
 
     await this.cascadeArchiveChildren(archivedRecord);
 
+    if (teardownError) {
+      throw teardownError.error;
+    }
     return { archivedAt };
   }
 
@@ -2284,6 +2401,19 @@ export class AgentManager {
       return;
     }
     const parentAgentId = parent.id;
+    // One child failing must not leave its siblings running under an archived parent.
+    const childErrors: unknown[] = [];
+    const isolate = async (childId: string, operation: () => Promise<void>): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        childErrors.push(error);
+        this.logger.warn(
+          { err: error, parentAgentId, childAgentId: childId },
+          "Failed to archive child agent with its parent",
+        );
+      }
+    };
     const records = await registry.listActive();
     for (const record of records) {
       if (record.archivedAt) {
@@ -2292,29 +2422,31 @@ export class AgentManager {
       if (record.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
         continue;
       }
-      const child = await registry.get(record.id);
-      if (!child || child.archivedAt || child.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
-        continue;
-      }
-      await this.runLifecycleMutation(child.id, async () => {
-        const currentChild = await registry.get(child.id);
-        if (
-          !currentChild ||
-          currentChild.archivedAt ||
-          currentChild.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId
-        ) {
+      await isolate(record.id, async () => {
+        const child = await registry.get(record.id);
+        if (!child || child.archivedAt || child.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
           return;
         }
-        if (shouldDetachFromArchivedParent(parent, currentChild)) {
-          const detached = await this.detachAgentUnlocked(currentChild.id);
-          if (!detached.live) {
-            this.dispatchStoredAgentState(detached.record);
+        await this.runLifecycleMutation(child.id, async () => {
+          const currentChild = await registry.get(child.id);
+          if (
+            !currentChild ||
+            currentChild.archivedAt ||
+            currentChild.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId
+          ) {
+            return;
           }
-        } else if (this.agents.has(currentChild.id)) {
-          await this.archiveAgentUnlocked(currentChild.id, parent.archivedAt);
-        } else {
-          await this.archiveSnapshotUnlocked(currentChild.id, parent.archivedAt);
-        }
+          if (shouldDetachFromArchivedParent(parent, currentChild)) {
+            const detached = await this.detachAgentUnlocked(currentChild.id);
+            if (!detached.live) {
+              this.dispatchStoredAgentState(detached.record);
+            }
+          } else if (this.agents.has(currentChild.id)) {
+            await this.archiveAgentUnlocked(currentChild.id, parent.archivedAt);
+          } else {
+            await this.archiveSnapshotUnlocked(currentChild.id, parent.archivedAt);
+          }
+        });
       });
     }
     // Internal children never reach storage, so the scan above cannot see them.
@@ -2324,13 +2456,18 @@ export class AgentManager {
       if (!child.internal || getParentAgentIdFromLabels(child.labels) !== parentAgentId) {
         continue;
       }
-      await this.runLifecycleMutation(child.id, async () => {
-        const current = this.agents.get(child.id);
-        if (!current || getParentAgentIdFromLabels(current.labels) !== parentAgentId) {
-          return;
-        }
-        await this.archiveAgentUnlocked(current.id, parent.archivedAt);
+      await isolate(child.id, async () => {
+        await this.runLifecycleMutation(child.id, async () => {
+          const current = this.agents.get(child.id);
+          if (!current || getParentAgentIdFromLabels(current.labels) !== parentAgentId) {
+            return;
+          }
+          await this.archiveAgentUnlocked(current.id, parent.archivedAt);
+        });
       });
+    }
+    if (childErrors.length > 0) {
+      throw childErrors[0];
     }
   }
 
@@ -2565,8 +2702,14 @@ export class AgentManager {
     const { config } = input;
     const opened = input.session.openOptionsPatch;
     if (!opened || Object.keys(opened).length === 0) return config;
-    const own = applyProviderOptionsPatch({ options: config.providerOptions, patch: opened });
-    return { ...config, providerOptions: Object.keys(own).length > 0 ? own : undefined };
+    const own = applyProviderOptionsPatch({
+      options: config.providerOptions,
+      patch: opened,
+    });
+    return {
+      ...config,
+      providerOptions: Object.keys(own).length > 0 ? own : undefined,
+    };
   }
 
   private storeOptionsPatch(input: { agent: ManagedAgent; patch: ProviderOptionsPatch }): void {
@@ -2680,7 +2823,9 @@ export class AgentManager {
         this.emitState(liveAgent, { persist: false });
         return liveAgent.metadata;
       }
-      const record = await this.writeStoredMetadata(agentId, { metadata: patch });
+      const record = await this.writeStoredMetadata(agentId, {
+        metadata: patch,
+      });
       if (!record.internal) this.dispatchStoredAgentState(record);
       return record.metadata;
     });
@@ -2697,7 +2842,9 @@ export class AgentManager {
       return { record, live: true };
     }
 
-    const nextRecord = await this.writeStoredMetadata(agentId, { labels: patch });
+    const nextRecord = await this.writeStoredMetadata(agentId, {
+      labels: patch,
+    });
     return { record: nextRecord, live: false };
   }
 
@@ -3008,6 +3155,7 @@ export class AgentManager {
     options?: AgentRunOptions,
   ): Promise<AgentRunResult> {
     const events = this.streamAgent(agentId, prompt, options);
+    const sessionIdBeforeRun = this.agents.get(agentId)?.persistence?.sessionId;
     const timeline: AgentTimelineItem[] = [];
     let finalText = "";
     let usage: AgentUsage | undefined;
@@ -3027,8 +3175,8 @@ export class AgentManager {
 
     finalText = this.getLastAssistantMessageFromTimeline(timeline) ?? "";
 
-    const agent = this.requireAgent(agentId);
-    const sessionId = agent.persistence?.sessionId;
+    // The turn already finished. An agent closed right after it must not discard the result.
+    const sessionId = this.agents.get(agentId)?.persistence?.sessionId ?? sessionIdBeforeRun;
     if (!sessionId) {
       throw new Error(`Agent ${agentId} has no persistence.sessionId after run completed`);
     }
@@ -3091,7 +3239,9 @@ export class AgentManager {
         });
         return;
       }
-      this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
+      this.dispatchStream(agent.id, event, {
+        timestamp: new Date().toISOString(),
+      });
     };
     void this.runForegroundMutation(agentId, async () => {
       try {
@@ -3104,6 +3254,9 @@ export class AgentManager {
           item: { type: "assistant_message", text: `[Error] ${text}` },
         });
       }
+    }).catch((error: unknown) => {
+      // Nobody awaits this run, so a failure while reporting the failure ends here.
+      this.logger.warn({ err: error, agentId }, "Out-of-band command failed and could not report");
     });
     return true;
   }
@@ -3191,7 +3344,10 @@ export class AgentManager {
       }
       agent.pendingReplacement = false;
       const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
-      this.runs.settleForegroundStart(pendingRun, { status: "failed", error: errorMsg });
+      this.runs.settleForegroundStart(pendingRun, {
+        status: "failed",
+        error: errorMsg,
+      });
       try {
         // A terminal rejection belongs after the submitted prompt even though no provider turn exists.
         if (options?.clientMessageId) {
@@ -3331,7 +3487,10 @@ export class AgentManager {
         agent.pendingReplacement = false;
       }
       const turnStartedAt = new Date();
-      this.runs.settleForegroundStart(pendingRun, { status: "started", turnId });
+      this.runs.settleForegroundStart(pendingRun, {
+        status: "started",
+        turnId,
+      });
       agent.activeForegroundTurnId = turnId;
       this.openActiveTurn(agent, turnId, turnStartedAt);
       agent.attention = { requiresAttention: false };
@@ -3432,7 +3591,10 @@ export class AgentManager {
     const persistenceHandle =
       mutableAgent.session.describePersistence() ??
       (mutableAgent.runtimeInfo?.sessionId
-        ? { provider: mutableAgent.provider, sessionId: mutableAgent.runtimeInfo.sessionId }
+        ? {
+            provider: mutableAgent.provider,
+            sessionId: mutableAgent.runtimeInfo.sessionId,
+          }
         : null);
     if (persistenceHandle) {
       mutableAgent.persistence = normalizePersistenceForConfig(
@@ -3881,7 +4043,9 @@ export class AgentManager {
       const bufferedResolution = agent.bufferedPermissionResolutions.get(requestId);
       if (bufferedResolution) {
         agent.bufferedPermissionResolutions.delete(requestId);
-        this.dispatchStream(agent.id, bufferedResolution, { timestamp: new Date().toISOString() });
+        this.dispatchStream(agent.id, bufferedResolution, {
+          timestamp: new Date().toISOString(),
+        });
       }
 
       return result;
@@ -4018,7 +4182,28 @@ export class AgentManager {
     options?: HydrateTimelineOptions,
   ): Promise<void> {
     const agent = this.requireSessionAgent(agentId);
-    await this.hydrateTimelineFromLegacyProviderHistory(agent, options);
+    if (agent.historyPrimed && !options?.force) {
+      return;
+    }
+    if (options?.force) {
+      await this.hydrateTimelineFromLegacyProviderHistory(agent, options);
+      return;
+    }
+    // Concurrent callers share one replay; a second one would record every row again.
+    const inFlight = this.timelineHydrations.get(agentId);
+    if (inFlight) {
+      await inFlight;
+      return;
+    }
+    const hydration = this.hydrateTimelineFromLegacyProviderHistory(agent, options);
+    this.timelineHydrations.set(agentId, hydration);
+    try {
+      await hydration;
+    } finally {
+      if (this.timelineHydrations.get(agentId) === hydration) {
+        this.timelineHydrations.delete(agentId);
+      }
+    }
   }
 
   async rewind(agentId: string, messageId: string, mode: RewindMode): Promise<void> {
@@ -4041,7 +4226,9 @@ export class AgentManager {
     }
     const providerMessageId = submittedRow?.providerMessageId ?? messageId;
 
-    if (this.hasInFlightRun(agentId)) {
+    // A run can start while a cancel is awaited. Take the lock only from a synchronous check
+    // that finds nothing in flight, so it never replaces a run that slipped in.
+    while (this.hasInFlightRun(agentId)) {
       await this.cancelAgentRunBefore(agentId, "rewind");
     }
 
@@ -4051,7 +4238,10 @@ export class AgentManager {
         { agentId, provider: agent.provider, messageId, mode },
         "agent.rewind.start",
       );
-      await invokeRewindCapability(agent.session, { messageId: providerMessageId, mode });
+      await invokeRewindCapability(agent.session, {
+        messageId: providerMessageId,
+        mode,
+      });
       if (mode !== "files") {
         await this.hydrateTimelineFromProvider(agentId, {
           force: true,
@@ -4302,9 +4492,12 @@ export class AgentManager {
             }
             if (isAgentBusy(event.agent.lifecycle)) {
               hasStarted = true;
+              // A retry that starts after a failed attempt is a new turn; its outcome decides.
+              terminalStatusOverride = null;
               return;
             }
-            if (!waitForActive || hasStarted) {
+            // A closed agent will not start the run being waited for.
+            if (!waitForActive || hasStarted || event.agent.lifecycle === "closed") {
               if (terminalStatusOverride) {
                 currentStatus = terminalStatusOverride;
               }
@@ -4333,6 +4526,10 @@ export class AgentManager {
         },
         { agentId, replayState: true },
       );
+      // The replay can finish the wait before subscribe returns, when cleanup had nothing to drop.
+      if (finished) {
+        cleanup();
+      }
     });
   }
 
@@ -4430,7 +4627,9 @@ export class AgentManager {
           await this.primeTimelineFromLegacyProviderHistory(managed, false, startupHistory);
         } else {
           for (const entry of buildImportedTimelineRows(session.initialTimeline)) {
-            this.recordTimeline(managed.id, entry.item, { timestamp: entry.timestamp });
+            this.recordTimeline(managed.id, entry.item, {
+              timestamp: entry.timestamp,
+            });
           }
         }
         this.refreshSessionPersistence(managed);
@@ -4464,9 +4663,36 @@ export class AgentManager {
     } catch (error) {
       if (!registered) {
         await this.closeUnregisteredSession(session);
+      } else if (!(error instanceof AgentManagerShuttingDownError)) {
+        await this.rollbackRegisteredSession(agentId, session);
       }
       throw error;
     }
+  }
+
+  // The caller sees registration fail, so the agent must not stay behind without an owner.
+  // Shutdown owns its agents' teardown, so it is left alone.
+  private async rollbackRegisteredSession(agentId: string, session: AgentSession): Promise<void> {
+    const managed = this.agents.get(agentId);
+    if (!managed || managed.session !== session) {
+      return;
+    }
+    this.agentStreamCoalescer.flushAndDiscard(agentId);
+    this.agents.delete(agentId);
+    this.previousStatuses.delete(agentId);
+    this.runtimeCleanupIdentities.delete(session);
+    if (managed.unsubscribeSession) {
+      managed.unsubscribeSession();
+      managed.unsubscribeSession = null;
+    }
+    this.runs.clearAgentRun(agentId);
+    this.discardRetainedAgentState(agentId);
+    this.notifyAgentRemoved({
+      id: agentId,
+      workspaceId: managed.workspaceId,
+      internal: managed.internal,
+    });
+    await this.closeUnregisteredSession(session);
   }
 
   private assertAcceptingAgentRegistrations(): void {
@@ -4525,7 +4751,9 @@ export class AgentManager {
       | undefined;
   }): Promise<{ durableTimelineHasRows: boolean }> {
     const { agentId, now, options } = params;
-    const timelineAlreadyPrimed = this.timelineStore.has(agentId);
+    // A timeline left by an agent that closed before its history was read holds no history.
+    const timelineAlreadyPrimed =
+      this.timelineStore.has(agentId) && !this.unprimedClosedTimelines.delete(agentId);
     const explicitTimelineSeed = buildExplicitTimelineSeedForRegister(now, options);
     const shouldSeedFromDurable =
       !explicitTimelineSeed && !this.timelineStore.has(agentId) && this.durableTimelineStore;
@@ -4982,7 +5210,9 @@ export class AgentManager {
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     await this.deleteCommittedTimeline(agent.id);
     this.timelineStore.delete(agent.id);
-    this.timelineStore.initialize(agent.id, { timestamp: new Date().toISOString() });
+    this.timelineStore.initialize(agent.id, {
+      timestamp: new Date().toISOString(),
+    });
     agent.historyPrimed = true;
 
     for (const event of this.providerSubagents.deleteParent(agent.id)) {
@@ -5058,7 +5288,10 @@ export class AgentManager {
     const providerSubagentEvents: AgentManagerEvent[] = [];
     for (const event of historySubagentEvents) {
       const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-      const managerEvent: AgentManagerEvent = { type: "provider_subagent", event: update };
+      const managerEvent: AgentManagerEvent = {
+        type: "provider_subagent",
+        event: update,
+      };
       if (deferredBroadcast) {
         providerSubagentEvents.push(managerEvent);
       } else if (broadcast) {
@@ -5160,7 +5393,10 @@ export class AgentManager {
       );
     }
 
-    const flags: StreamEventFlags = { shouldDispatchEvent: true, shouldNotifyWaiters: true };
+    const flags: StreamEventFlags = {
+      shouldDispatchEvent: true,
+      shouldNotifyWaiters: true,
+    };
 
     const dispatchPromise = this.dispatchStreamEventByType({
       agent,
@@ -5187,7 +5423,9 @@ export class AgentManager {
       }
 
       if (flags.shouldDispatchEvent) {
-        this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
+        this.dispatchStream(agent.id, event, {
+          timestamp: new Date().toISOString(),
+        });
       }
     }
 
@@ -5291,7 +5529,10 @@ export class AgentManager {
         this.applyObservedMode(agent, event.currentModeId);
         agent.availableModes = event.availableModes;
         if (agent.runtimeInfo) {
-          agent.runtimeInfo = { ...agent.runtimeInfo, modeId: event.currentModeId };
+          agent.runtimeInfo = {
+            ...agent.runtimeInfo,
+            modeId: event.currentModeId,
+          };
         }
         flags.shouldDispatchEvent = false;
         this.emitState(agent);
@@ -5300,7 +5541,10 @@ export class AgentManager {
         agent.runtimeInfo = event.runtimeInfo;
         if (!agent.persistence && event.runtimeInfo.sessionId) {
           agent.persistence = normalizePersistenceForConfig(
-            { provider: agent.provider, sessionId: event.runtimeInfo.sessionId },
+            {
+              provider: agent.provider,
+              sessionId: event.runtimeInfo.sessionId,
+            },
             agent.config,
           );
         }
@@ -5353,7 +5597,12 @@ export class AgentManager {
         });
         return undefined;
       case "turn_started":
-        this.onStreamTurnStarted({ agent, eventTurnId, isForegroundEvent, flags });
+        this.onStreamTurnStarted({
+          agent,
+          eventTurnId,
+          isForegroundEvent,
+          flags,
+        });
         return undefined;
       case "permission_requested":
         this.onStreamPermissionRequested(agent, event);
@@ -5394,6 +5643,7 @@ export class AgentManager {
     flags.shouldNotifyWaiters = false;
     for (const item of projectAgentMessages(event.item)) {
       if (
+        !options?.fromHistory &&
         item.type === "user_message" &&
         item.clientMessageId &&
         this.reconcileSubmittedPromptEcho(agent, item, event.turnId)
@@ -5485,12 +5735,20 @@ export class AgentManager {
       agent.lifecycle = "error";
     }
     agent.lastError = event.error;
-    await this.appendSystemErrorTimelineMessage(
-      agent,
-      event.provider,
-      this.formatTurnFailedMessage(event),
-      options,
-    );
+    try {
+      await this.appendSystemErrorTimelineMessage(
+        agent,
+        event.provider,
+        this.formatTurnFailedMessage(event),
+        options,
+      );
+    } catch (error) {
+      // A store read failure must not stop the turn from reaching its terminal cleanup.
+      this.logger.warn(
+        { err: error, agentId: agent.id },
+        "Failed to record turn failure in the timeline",
+      );
+    }
     this.resolvePendingPermissionsForAgent(agent, event.provider, options, "Turn failed");
   }
 
@@ -5654,7 +5912,11 @@ export class AgentManager {
     prompt: AgentPromptInput,
     clientMessageId: string,
     outcome: "accepted" | "rejected",
-    options?: { messageId?: string; providerMessageId?: string; turnId?: string },
+    options?: {
+      messageId?: string;
+      providerMessageId?: string;
+      turnId?: string;
+    },
   ): void {
     const items = projectAgentMessages({
       type: "user_message",
@@ -6070,21 +6332,30 @@ export class AgentManager {
   private eventBelongsToInternalAgent(event: AgentManagerEvent): boolean {
     if (event.type === "agent_state") return event.agent.internal === true;
     if (event.type === "agent_removed") return event.internal;
-    if (event.type === "agent_stream") return this.agents.get(event.agentId)?.internal === true;
-    if (event.type === "background_work") return this.agents.get(event.agentId)?.internal === true;
+    if (event.type === "agent_stream") return this.isInternalAgentId(event.agentId);
+    if (event.type === "background_work") return this.isInternalAgentId(event.agentId);
     if (event.type !== "provider_subagent") return false;
     const parentAgentId =
       event.event.type === "upsert"
         ? event.event.subagent.parentAgentId
         : event.event.parentAgentId;
-    return this.agents.get(parentAgentId)?.internal === true;
+    return this.isInternalAgentId(parentAgentId);
+  }
+
+  // An archived internal agent leaves the live map, but its late events must stay internal.
+  private isInternalAgentId(agentId: string): boolean {
+    const live = this.agents.get(agentId);
+    if (live) return live.internal === true;
+    return this.getRetiredInternalAgent(agentId) !== null;
   }
 
   private async normalizeConfig(
     config: AgentSessionConfig,
     options: NormalizeConfigOptions = {},
   ): Promise<AgentSessionConfig> {
-    const normalized: AgentSessionConfig = { ...this.withConvertedOptions(config) };
+    const normalized: AgentSessionConfig = {
+      ...this.withConvertedOptions(config),
+    };
 
     // Always resolve cwd to absolute path for consistent history file lookup
     if (normalized.cwd) {
@@ -6172,7 +6443,10 @@ export class AgentManager {
     provider: AgentProvider,
     options: T,
   ): T {
-    return convertLegacyOptions({ provider: this.adapterOf(provider), options }) as T;
+    return convertLegacyOptions({
+      provider: this.adapterOf(provider),
+      options,
+    }) as T;
   }
 
   private withConvertedOptions(config: AgentSessionConfig): AgentSessionConfig {
@@ -6315,12 +6589,18 @@ export class AgentManager {
         throw new Error(`MCP server '${name}' from plugin ${owner} collides with ${existingOwner}`);
       }
     }
-    launchConfig = { ...launchConfig, pluginAppendSystemPrompt: launchContext.appendSystemPrompt };
+    launchConfig = {
+      ...launchConfig,
+      pluginAppendSystemPrompt: launchContext.appendSystemPrompt,
+    };
     const merged =
       Object.keys(launchContext.mcpServers ?? {}).length > 0
         ? {
             ...launchConfig,
-            mcpServers: { ...launchConfig.mcpServers, ...launchContext.mcpServers },
+            mcpServers: {
+              ...launchConfig.mcpServers,
+              ...launchContext.mcpServers,
+            },
           }
         : launchConfig;
     return launchContext.paseoTools ? stripInternalPaseoMcpServer(merged) : merged;
@@ -6331,9 +6611,9 @@ export class AgentManager {
     if (!client) {
       const configuredProviders = this.getConfiguredProviderIds();
       throw new Error(
-        `Unknown provider '${options.provider}'. Configured providers: ${formatProviderList(
-          configuredProviders,
-        )}.`,
+        `Unknown provider '${
+          options.provider
+        }'. Configured providers: ${formatProviderList(configuredProviders)}.`,
       );
     }
 
