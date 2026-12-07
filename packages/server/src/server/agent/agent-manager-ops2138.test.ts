@@ -360,6 +360,39 @@ test("registerSession rolls back the agent and closes the session when a later s
   expect(client.sessions[0]?.closeCalls).toBe(1);
 });
 
+// F285 (rollback of a stored agent)
+test("a failed reopen of a stored agent publishes it closed, never removed, and keeps its record", async () => {
+  const { manager, registry, create, workdir } = setup();
+  const agent = await create();
+  await manager.closeAgent(agent.id);
+  expect(await registry.get(agent.id)).not.toBeNull();
+
+  const seen: AgentManagerEvent[] = [];
+  manager.subscribe((event) => seen.push(event), { replayState: false, includeInternal: true });
+  const original = registry.applySnapshot.bind(registry);
+  let failOnce = true;
+  vi.spyOn(registry, "applySnapshot").mockImplementation(async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("disk full");
+    }
+    return original(...args);
+  });
+
+  await expect(
+    manager.resumeAgentFromPersistence(
+      { provider: "codex", sessionId: "s-reopen" },
+      { cwd: workdir },
+      agent.id,
+      { workspaceId: undefined },
+    ),
+  ).rejects.toThrow("disk full");
+
+  expect(manager.getAgent(agent.id)).toBeNull();
+  expect(seen.some((event) => event.type === "agent_removed")).toBe(false);
+  expect(await registry.get(agent.id)).not.toBeNull();
+});
+
 // F286
 // 0.20.0은 hydrateTimelineFromProvider를 없애고 등록 전에 이력을 가져오므로 같은 동시 보충 호출을 만들 수 없습니다.
 test.skip("concurrent hydrateTimelineFromProvider calls do not duplicate history rows", () => {});

@@ -6432,15 +6432,39 @@ export class AgentManager {
   private async rollbackRegisteredSession(agentId: string, session: AgentSession): Promise<void> {
     const managed = this.agents.get(agentId);
     if (!managed || managed.session !== session) return;
-    await this.prepareAgentForClosure(managed, "agent registration failed");
+    const closed = await this.prepareAgentForClosure(managed, "agent registration failed");
     this.runtimeCleanupIdentities.delete(session);
     this.discardRuntimeState(agentId);
-    this.notifyAgentRemoved({
-      id: agentId,
-      workspaceId: managed.workspaceId,
-      internal: managed.internal,
-    });
+    // A stored agent is still the user's agent after a failed reopen. Announcing it removed
+    // would make the daemon delete its queued messages, so it is published as closed instead.
+    if (await this.hasStoredAgentRecord(managed)) {
+      try {
+        await this.persistSnapshot(closed);
+      } catch (error) {
+        this.logger.warn(
+          { err: error, agentId },
+          "Could not record the closed state after a failed registration",
+        );
+      }
+      this.emitClosedAgent(closed, { persist: false });
+    } else {
+      this.notifyAgentRemoved({
+        id: agentId,
+        workspaceId: managed.workspaceId,
+        internal: managed.internal,
+      });
+    }
     await this.closeUnregisteredSession(session);
+  }
+
+  private async hasStoredAgentRecord(agent: { id: string; internal?: boolean }): Promise<boolean> {
+    if (agent.internal === true || !this.registry) return false;
+    try {
+      return (await this.registry.get(agent.id)) !== null;
+    } catch {
+      // Unknown means keep it: treating it as gone would drop its queued messages.
+      return true;
+    }
   }
 
   private async applyInitialRegisterTimeline(
