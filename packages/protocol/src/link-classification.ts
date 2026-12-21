@@ -65,6 +65,25 @@ export function normalizePersistedExternalProtocol(raw: string): string | null {
   return trimmed;
 }
 
+const AVIV_AGENT_BRIDGE_HOST = "reports.avivland.com";
+const AVIV_AGENT_BRIDGE_PATH = "/s/vo6bgxntyp/";
+const AVIV_AGENT_BRIDGE_HASH = /^#(srv_[A-Za-z0-9]+)\/([0-9a-f-]{36})$/i;
+
+function parseAvivAgentBridgeLink(parsed: URL): PaseoInternalLinkTarget | null {
+  if (
+    parsed.protocol.toLowerCase() !== "https:" ||
+    parsed.hostname.toLowerCase() !== AVIV_AGENT_BRIDGE_HOST ||
+    parsed.pathname !== AVIV_AGENT_BRIDGE_PATH
+  ) {
+    return null;
+  }
+  const match = AVIV_AGENT_BRIDGE_HASH.exec(parsed.hash);
+  if (!match) {
+    return null;
+  }
+  return { kind: "agent", serverId: match[1], agentId: match[2] };
+}
+
 /**
  * Single shared URL classifier across Desktop, Web, and Mobile.
  * Uses `try { new URL(...) }` instead of `URL.canParse` for Hermes compatibility.
@@ -92,6 +111,15 @@ export function classifyLink(rawUrl: unknown): LinkClassification {
       return { kind: "internal", url: parsed.href, target };
     }
     return { kind: "block", protocol: PASEO_LINK_SCHEME, reason: "unroutable-internal" };
+  }
+
+  const bridgeTarget = parseAvivAgentBridgeLink(parsed);
+  if (bridgeTarget) {
+    return {
+      kind: "internal",
+      url: parsed.href,
+      target: bridgeTarget,
+    };
   }
 
   if (ALWAYS_ALLOWED_WEB_PROTOCOLS.has(protocol)) {

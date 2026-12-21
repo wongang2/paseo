@@ -56,3 +56,16 @@ export function resolveAgentRoute(input: {
 
   return { kind: "fetchingAgent" };
 }
+
+export function resolveAgentRouteNavigationKey(
+  resolution: AgentRouteResolution,
+  serverId: string,
+  agentId: string,
+): string | null {
+  if (resolution.kind === "invalid") return `invalid:${serverId}:${agentId}`;
+  if (resolution.kind === "resolved") {
+    return `resolved:${serverId}:${agentId}:${resolution.workspaceId}`;
+  }
+  if (resolution.kind === "notFound") return `not-found:${serverId}:${agentId}`;
+  return null;
+}

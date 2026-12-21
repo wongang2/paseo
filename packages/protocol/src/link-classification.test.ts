@@ -33,6 +33,20 @@ describe("link classification", () => {
     });
   });
 
+  it("classifies Aviv agent bridge URLs as internal agent targets", () => {
+    const agentId = "65f945f3-e4e7-4df5-b5e9-cd35af3b2cd4";
+    expect(
+      classifyLink(`https://reports.avivland.com/s/vo6bgxntyp/#srv_cmd2g5Z4uxpZ/${agentId}`),
+    ).toEqual({
+      kind: "internal",
+      url: `https://reports.avivland.com/s/vo6bgxntyp/#srv_cmd2g5Z4uxpZ/${agentId}`,
+      target: { kind: "agent", serverId: "srv_cmd2g5Z4uxpZ", agentId },
+    });
+    expect(
+      classifyLink(`https://reports.avivland.com/s/vo6bgxntyp/#desk/${agentId}`),
+    ).toMatchObject({ kind: "web", protocol: "https:" });
+  });
+
   it("blocks unroutable or sensitive paseo:// URLs without falling through to external-protocol", () => {
     for (const candidate of [
       "paseo://app/chat",

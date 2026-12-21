@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { resolveAgentRoute } from "@/navigation/agent-route-resolution";
+import {
+  resolveAgentRoute,
+  resolveAgentRouteNavigationKey,
+} from "@/navigation/agent-route-resolution";
 
 const VALID_ROUTE = {
   serverId: "server-1",
@@ -97,5 +100,15 @@ describe("resolveAgentRoute", () => {
         lookup: { kind: "idle" },
       }),
     ).toEqual({ kind: "invalid" });
+  });
+
+  it("includes serverId and agentId in navigation keys for same-workspace jumps", () => {
+    const resolved = { kind: "resolved", workspaceId: "workspace-1" } as const;
+    expect(resolveAgentRouteNavigationKey(resolved, "srv-1", "agent-1")).not.toBe(
+      resolveAgentRouteNavigationKey(resolved, "srv-1", "agent-2"),
+    );
+    expect(resolveAgentRouteNavigationKey(resolved, "srv-1", "agent-1")).not.toBe(
+      resolveAgentRouteNavigationKey(resolved, "srv-2", "agent-1"),
+    );
   });
 });

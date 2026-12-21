@@ -3,7 +3,11 @@ import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
 import { useFetchQuery } from "@/data/query";
-import { resolveAgentRoute, type AgentRouteLookup } from "@/navigation/agent-route-resolution";
+import {
+  resolveAgentRoute,
+  resolveAgentRouteNavigationKey,
+  type AgentRouteLookup,
+} from "@/navigation/agent-route-resolution";
 import { AgentRouteResolutionView } from "@/navigation/agent-route-resolution-view";
 import { useActiveRefusalHost } from "@/hosts/host-refusal-sheet-state";
 import { useHasHydratedWorkspaces } from "@/stores/session-store-hooks";
@@ -14,6 +18,8 @@ import { getHostRuntimeStore, useHostRuntimeSnapshot, useHosts } from "@/runtime
 import { buildHostRootRoute, buildSettingsHostRoute } from "@/utils/host-routes";
 import { toErrorMessage } from "@/utils/error-messages";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
+
+const FETCHING_AGENT_RESOLUTION = { kind: "fetchingAgent" } as const;
 
 export default function HostAgentReadyRoute() {
   return (
@@ -108,7 +114,7 @@ function HostAgentReadyRouteContent() {
   useActiveRefusalHost(serverId, isRouteFocused && isVisibleAgentRouteResolution(resolution));
 
   useEffect(() => {
-    const navigationKey = resolveAgentRouteNavigationKey(resolution);
+    const navigationKey = resolveAgentRouteNavigationKey(resolution, serverId, agentId);
     if (!navigationKey || handledNavigationRef.current === navigationKey) {
       return;
     }
@@ -160,7 +166,20 @@ function HostAgentReadyRouteContent() {
     );
   }
 
-  return null;
+  // Keep a visible loading indicator instead of rendering `null` over `surface0` (`#000000`),
+  // preventing a black blank screen flash or stall during navigation transitions.
+  return (
+    <AgentRouteResolutionView
+      serverId={serverId}
+      resolution={FETCHING_AGENT_RESOLUTION}
+      hostName={hostName}
+      lastHostError={runtimeSnapshot?.lastError ?? null}
+      helloRejection={runtimeSnapshot?.helloRejection ?? null}
+      onRetry={handleRetry}
+      onManageHost={handleManageHost}
+      onBack={handleBack}
+    />
+  );
 }
 
 function readStringParam(value: string | undefined): string {
@@ -181,15 +200,6 @@ function canLookupAgentRoute(input: {
     input.connectionStatus === "online" &&
     !input.agentWorkspaceId,
   );
-}
-
-function resolveAgentRouteNavigationKey(
-  resolution: ReturnType<typeof resolveAgentRoute>,
-): string | null {
-  if (resolution.kind === "invalid") return "invalid";
-  if (resolution.kind === "resolved") return `workspace:${resolution.workspaceId}`;
-  if (resolution.kind === "notFound") return "not-found";
-  return null;
 }
 
 function isVisibleAgentRouteResolution(
